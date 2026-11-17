@@ -60,6 +60,33 @@ class UsuarioGeneralController extends Controller
         ], 201);
     }
 
+    /**
+     * Helper para verificar y revertir a rol General si expiró el plazo de 1 semana para estudiantes de 1er semestre
+     */
+    private function verificarYRevertirPlazoPrimerSemestre($usuario): void
+    {
+        if (!$usuario || !$usuario->fecha_limite_primer_semestre) {
+            return;
+        }
+
+        // Si la fecha límite de gracia de 1 semana ya expiró
+        if (now()->gt($usuario->fecha_limite_primer_semestre)) {
+            $usuario->tipo_usuario = 1;
+            $usuario->fecha_limite_primer_semestre = null;
+            $usuario->save();
+
+            // Eliminar registro provisional de estudiante
+            Estudiante::where('id_usuario', $usuario->id_usuario)->delete();
+
+            // Invalidar solicitudes pendientes de verificación
+            VerificacionRol::where('id_usuario', $usuario->id_usuario)
+                ->where('utilizado', 0)
+                ->update(['utilizado' => 1]);
+
+            Log::info("Plazo de 1er semestre vencido para usuario {$usuario->id_usuario}. Revertido automáticamente a rol General.");
+        }
+    }
+
     // Método para iniciar sesión con registro en tb_inicio_sesion
     public function login(Request $request): JsonResponse
     {
@@ -76,6 +103,10 @@ class UsuarioGeneralController extends Controller
                 'mensaje' => 'El número de documento no se encuentra registrado.',
             ], 404);
         }
+
+        // Verificar si su plazo de gracia de 1er semestre caducó
+        $this->verificarYRevertirPlazoPrimerSemestre($usuario);
+        $usuario->refresh();
 
         // Registrar automáticamente el inicio de sesión en tb_inicio_sesion
         InicioSesion::create([
@@ -118,6 +149,9 @@ class UsuarioGeneralController extends Controller
         }
 
         $datos['nombre_tipo'] = ((int)$usuario->tipo_usuario === 2) ? 'Estudiante' : 'General';
+        $datos['primer_semestre_usado'] = (bool)($usuario->primer_semestre_usado ?? false);
+        $datos['fecha_limite_primer_semestre'] = $usuario->fecha_limite_primer_semestre ? $usuario->fecha_limite_primer_semestre->toIso8601String() : null;
+        $datos['es_provisional_primer_semestre'] = !empty($usuario->fecha_limite_primer_semestre);
 
         return $datos;
     }
@@ -130,6 +164,10 @@ class UsuarioGeneralController extends Controller
         if (!$usuario) {
             return response()->json(['mensaje' => 'Usuario no encontrado.'], 404);
         }
+
+        // Verificar si su plazo de gracia de 1er semestre caducó
+        $this->verificarYRevertirPlazoPrimerSemestre($usuario);
+        $usuario->refresh();
 
         return response()->json([
             'usuario' => $this->formatearUsuarioConDatos($usuario),
@@ -146,6 +184,11 @@ class UsuarioGeneralController extends Controller
         ]);
 
         $usuario = UsuarioGeneral::where('id_usuario', $validated['id_usuario'])->first();
+
+        if ($usuario) {
+            $this->verificarYRevertirPlazoPrimerSemestre($usuario);
+            $usuario->refresh();
+        }
 
         // RESTRICCIÓN: Para el usuario general (tipo_usuario = 1), no se permite registrar salones de clase
         if ($usuario && (int)$usuario->tipo_usuario === 1) {
@@ -317,7 +360,7 @@ class UsuarioGeneralController extends Controller
         ], 200);
     }
 
-    // Método para solicitar cambio de rol a Estudiante mediante correo @itfip.edu.co (vigencia 5 minutos)
+    // Método para solicitar cambio de rol a Estudiante mediante correo @itfip.edu.co (vigencia 1 semana si es 1er semestre, o 5 min si >= 2do semestre)
     public function solicitarCambioRol(Request $request): JsonResponse
     {
         $validated = $request->validate([
@@ -344,9 +387,20 @@ class UsuarioGeneralController extends Controller
 
         $usuario = UsuarioGeneral::where('id_usuario', $validated['id_usuario'])->first();
 
+        // Verificar si el plazo provisional previo ya caducó
+        $this->verificarYRevertirPlazoPrimerSemestre($usuario);
+        $usuario->refresh();
+
         if ((int)$usuario->tipo_usuario === 2) {
+            if ($usuario->fecha_limite_primer_semestre) {
+                return response()->json([
+                    'mensaje' => 'Ya cuentas con acceso provisional de 1 semana para estudiantes de primer semestre. Recuerda activar tu correo institucional y confirmar el enlace antes del ' . $usuario->fecha_limite_primer_semestre->format('d/m/Y H:i') . '.',
+                    'provisional' => true,
+                    'fecha_limite' => $usuario->fecha_limite_primer_semestre->toIso8601String(),
+                ], 400);
+            }
             return response()->json([
-                'mensaje' => 'El usuario ya cuenta con el rol de Estudiante activo.',
+                'mensaje' => 'El usuario ya cuenta con el rol de Estudiante activo y verificado.',
             ], 400);
         }
 
@@ -361,6 +415,44 @@ class UsuarioGeneralController extends Controller
             ], 422);
         }
 
+        $esPrimerSemestre = ((int)$validated['id_semestre'] === 1);
+
+        if ($esPrimerSemestre) {
+            // Verificar si ya usó la oportunidad única de 1er semestre
+            if ($usuario->primer_semestre_usado) {
+                return response()->json([
+                    'mensaje' => 'Ya has utilizado la oportunidad única de plazo especial de 1 semana para estudiantes de primer semestre. Si aún eres estudiante de primer semestre, debes contar con tu correo institucional activo para verificar tu cuenta en el tiempo regular.',
+                    'primer_semestre_usado' => true,
+                ], 403);
+            }
+
+            // 1 semana (7 días) de plazo para activar correo y verificar
+            $expiraEn = now()->addDays(7);
+            $minutosValidez = 10080;
+
+            // Asignar rol provisional de estudiante de inmediato
+            $usuario->primer_semestre_usado = true;
+            $usuario->fecha_limite_primer_semestre = $expiraEn;
+            $usuario->tipo_usuario = 2; // Acceso activo inmediato
+            $usuario->correo_institucional = strtolower($validated['correo_institucional']);
+            $usuario->save();
+
+            // Registrar datos provisionales en tb_estudiante
+            Estudiante::updateOrCreate(
+                ['id_usuario' => $usuario->id_usuario],
+                [
+                    'correo_institucional' => strtolower($validated['correo_institucional']),
+                    'id_carrera' => $validated['id_carrera'],
+                    'id_semestre' => $validated['id_semestre'],
+                    'fecha_registro' => now(),
+                ]
+            );
+        } else {
+            // Semestre 2 o superior: tiempo estándar de 5 minutos
+            $expiraEn = now()->addMinutes(5);
+            $minutosValidez = 5;
+        }
+
         // Invalidar solicitudes pendientes anteriores para este usuario
         VerificacionRol::where('id_usuario', $usuario->id_usuario)
             ->where('utilizado', 0)
@@ -368,7 +460,6 @@ class UsuarioGeneralController extends Controller
 
         // Generar token único y seguro
         $token = Str::random(60);
-        $expiraEn = now()->addMinutes(5);
 
         $verificacion = VerificacionRol::create([
             'id_usuario' => $usuario->id_usuario,
@@ -398,10 +489,15 @@ class UsuarioGeneralController extends Controller
             'semestre' => $semestreObj ? $semestreObj->semestre : '',
             'enlace' => $enlaceVerificacion,
             'fecha_expiracion' => $expiraEn->format('d/m/Y H:i:s'),
+            'es_primer_semestre' => $esPrimerSemestre,
         ];
 
         try {
             Mail::send([], [], function ($message) use ($verificacion, $datosCorreo) {
+                $tiempoAlertaTexto = $datosCorreo['es_primer_semestre']
+                    ? "⚠️ <strong>Plazo especial de 1er semestre (Oportunidad Única):</strong> Como estudiante de primer semestre, dispones de <strong>7 días (1 semana)</strong> para activar tu correo institucional y verificar este enlace ({$datosCorreo['fecha_expiracion']}). Durante esta semana cuentas con <strong>acceso provisional a las áreas de Estudiante</strong>. Si no confirmas antes de la fecha límite, tu cuenta volverá automáticamente al rol General de forma irreversible."
+                    : "⚠️ <strong>Tiempo límite:</strong> Este enlace caducará automáticamente en <strong>5 minutos</strong> ({$datosCorreo['fecha_expiracion']}). Si no confirmas antes de este lapso, deberás solicitar uno nuevo.";
+
                 $cuerpoHtml = "
                 <div style='font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e0e0e0; border-radius: 8px; overflow: hidden;'>
                     <div style='background-color: #0b3c5d; padding: 20px; text-align: center; color: #ffffff;'>
@@ -422,7 +518,7 @@ class UsuarioGeneralController extends Controller
                             <p style='margin: 0;'><strong>Semestre:</strong> {$datosCorreo['semestre']}</p>
                         </div>
                         <p style='color: #4a5568; font-size: 15px; line-height: 1.6;'>
-                            Al confirmar este cambio, obtendrás acceso inmediato a <strong>todos los salones, aulas, laboratorios y recorridos</strong> de los bloques del campus.
+                            Al confirmar este cambio, obtendrás acceso a <strong>todos los salones, aulas, laboratorios y recorridos</strong> de los bloques del campus.
                         </p>
                         <div style='text-align: center; margin: 30px 0;'>
                             <a href='{$datosCorreo['enlace']}' style='background-color: #3182ce; color: #ffffff; padding: 14px 28px; text-decoration: none; border-radius: 6px; font-weight: bold; font-size: 16px; display: inline-block; box-shadow: 0 4px 6px rgba(50, 50, 93, 0.11);'>
@@ -431,7 +527,7 @@ class UsuarioGeneralController extends Controller
                         </div>
                         <div style='background-color: #fffaf0; border-left: 4px solid #dd6b20; padding: 12px 16px; border-radius: 4px; margin-bottom: 20px;'>
                             <p style='margin: 0; color: #9c4221; font-size: 13px;'>
-                                ⚠️ <strong>Tiempo límite:</strong> Este enlace caducará automáticamente en <strong>5 minutos</strong> ({$datosCorreo['fecha_expiracion']}). Si no confirmas antes de este lapso, deberás solicitar uno nuevo.
+                                {$tiempoAlertaTexto}
                             </p>
                         </div>
                         <p style='color: #a0aec0; font-size: 12px; margin-top: 30px;'>
@@ -452,14 +548,21 @@ class UsuarioGeneralController extends Controller
             Log::error("Error enviando correo de verificación de rol: " . $th->getMessage());
         }
 
+        $mensajeRespuesta = $esPrimerSemestre
+            ? '¡Plazo especial activado! Tienes 1 semana (7 días) para activar tu correo institucional (' . $verificacion->correo_institucional . ') y confirmar tu cuenta. Mientras tanto, ya tienes acceso provisional como Estudiante. Si no lo verificas antes del ' . $expiraEn->format('d/m/Y H:i') . ', tu cuenta volverá automáticamente a General y no podrás volver a solicitar este plazo especial.'
+            : 'Se ha enviado un enlace de verificación a ' . $verificacion->correo_institucional . '. Revisa tu bandeja de entrada o carpeta de spam para confirmar que el correo está activo y registrado. Tienes 5 minutos para abrir el enlace.';
+
         return response()->json([
-            'mensaje' => 'Se ha enviado un enlace de verificación a ' . $verificacion->correo_institucional . '. Revisa tu bandeja de entrada o carpeta de spam para confirmar que el correo está activo y registrado. Tienes 5 minutos para abrir el enlace.',
+            'mensaje' => $mensajeRespuesta,
             'expira_en' => $expiraEn->toIso8601String(),
-            'minutos_validez' => 5,
+            'es_primer_semestre' => $esPrimerSemestre,
+            'dias_validez' => $esPrimerSemestre ? 7 : 0,
+            'minutos_validez' => $minutosValidez,
+            'usuario' => $this->formatearUsuarioConDatos($usuario),
         ], 200);
     }
 
-    // Método para confirmar y aplicar el cambio de rol con token de 5 minutos
+    // Método para confirmar y aplicar el cambio de rol con token de verificación
     public function verificarCambioRol(Request $request)
     {
         $urlFrontend = env('FRONTEND_URL', 'https://unimap.zetsuen33.workers.dev');
@@ -494,8 +597,30 @@ class UsuarioGeneralController extends Controller
             ], 400);
         }
 
-        // Validar expiración de 5 minutos
+        // Validar expiración (7 días si 1er semestre, o 5 min si semestre >= 2)
         if (now()->gt($verificacion->expira_en)) {
+            $esPrimerSemestre = ((int)$verificacion->id_semestre === 1);
+
+            if ($esPrimerSemestre) {
+                // Revertir rol a General inmediatamente
+                $usuario = UsuarioGeneral::where('id_usuario', $verificacion->id_usuario)->first();
+                if ($usuario) {
+                    $usuario->tipo_usuario = 1;
+                    $usuario->fecha_limite_primer_semestre = null;
+                    $usuario->save();
+                    Estudiante::where('id_usuario', $usuario->id_usuario)->delete();
+                }
+
+                if ($request->isMethod('get') && !$request->wantsJson()) {
+                    return redirect("{$urlFrontend}/VerificarRol?error=token_expirado&semestre=1");
+                }
+                return response()->json([
+                    'mensaje' => 'El plazo de 1 semana para verificar tu correo institucional de primer semestre ha vencido. Tu cuenta ha vuelto al rol General de forma irreversible.',
+                    'expirado' => true,
+                    'es_primer_semestre' => true,
+                ], 410);
+            }
+
             if ($request->isMethod('get') && !$request->wantsJson()) {
                 return redirect("{$urlFrontend}/VerificarRol?error=token_expirado");
             }
@@ -513,9 +638,10 @@ class UsuarioGeneralController extends Controller
             ], 404);
         }
 
-        // 1. Actualizar usuario a Estudiante (tipo_usuario = 2) y guardar su correo institucional
+        // 1. Confirmar usuario definitivamente como Estudiante (limpiar fecha límite provisional)
         $usuario->tipo_usuario = 2;
         $usuario->correo_institucional = $verificacion->correo_institucional;
+        $usuario->fecha_limite_primer_semestre = null; // Verificación definitiva completada
         $usuario->save();
 
         // 2. Guardar registro en la tabla extendida tb_estudiante

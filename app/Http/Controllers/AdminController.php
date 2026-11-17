@@ -1529,4 +1529,310 @@ class AdminController extends Controller
             ], 500);
         }
     }
+
+    /**
+     * Obtener lista de tablas, registros aproximados/exactos y peso en bytes para mantenimiento
+     */
+    public function obtenerTablasBaseDatos(Request $request): JsonResponse
+    {
+        try {
+            $tablesInfo = DB::select("
+                SELECT 
+                    table_name AS name,
+                    table_rows AS approx_rows,
+                    COALESCE(data_length + index_length, 0) AS total_bytes,
+                    COALESCE(data_length, 0) AS data_bytes,
+                    COALESCE(index_length, 0) AS index_bytes,
+                    create_time,
+                    update_time
+                FROM information_schema.tables 
+                WHERE table_schema = DATABASE()
+                ORDER BY table_name ASC
+            ");
+
+            $protectedTables = ['migrations', 'tb_admins'];
+
+            $categorias = [
+                'tb_admins' => 'Seguridad',
+                'migrations' => 'Sistema',
+                'tb_carreras' => 'Maestros',
+                'tb_documentos' => 'Maestros',
+                'tb_facultades' => 'Maestros',
+                'tb_semestre' => 'Maestros',
+                'tb_tipo_usuario' => 'Maestros',
+                'tb_configuracion_modulos' => 'Configuración',
+                'tb_usuario_general' => 'Usuarios',
+                'tb_estudiante' => 'Usuarios',
+                'tb_verificaciones_rol' => 'Seguridad',
+                'tb_testers' => 'Seguridad',
+                'tb_inicio_sesion' => 'Registros / Auditoría',
+                'tb_lugares_recorridos' => 'Actividad',
+                'tb_reportes_mapa' => 'Soporte',
+                'tb_encuestas' => 'Encuestas',
+                'tb_respuestas_encuesta' => 'Encuestas',
+                'tb_notificaciones' => 'Avisos',
+                'tb_telemetria_cargas_unity' => 'Telemetría',
+                'tb_admin_auditoria' => 'Registros / Auditoría',
+                'tb_admin_sesiones' => 'Registros / Auditoría',
+            ];
+
+            $resultadoTablas = [];
+            $totalRegistros = 0;
+            $totalBytes = 0;
+
+            foreach ($tablesInfo as $tbl) {
+                $nombre = $tbl->name;
+                $esProtegida = in_array(strtolower($nombre), $protectedTables);
+
+                try {
+                    $exactRows = DB::table($nombre)->count();
+                } catch (\Throwable $e) {
+                    $exactRows = (int)$tbl->approx_rows;
+                }
+
+                $bytes = (int)$tbl->total_bytes;
+                $totalRegistros += $exactRows;
+                $totalBytes += $bytes;
+
+                $resultadoTablas[] = [
+                    'name' => $nombre,
+                    'rows' => $exactRows,
+                    'bytes' => $bytes,
+                    'categoria' => $categorias[$nombre] ?? 'General',
+                    'can_truncate' => !$esProtegida,
+                    'is_protected' => $esProtegida,
+                    'create_time' => $tbl->create_time,
+                    'update_time' => $tbl->update_time,
+                ];
+            }
+
+            return response()->json([
+                'tablas' => $resultadoTablas,
+                'resumen' => [
+                    'total_tablas' => count($resultadoTablas),
+                    'total_registros' => $totalRegistros,
+                    'total_bytes' => $totalBytes,
+                    'database_name' => DB::getDatabaseName(),
+                ],
+            ], 200);
+        } catch (\Exception $e) {
+            return response()->json([
+                'message' => 'Error al obtener información de tablas: ' . $e->getMessage(),
+            ], 500);
+        }
+    }
+
+    /**
+     * Generar y descargar respaldo SQL de toda la base de datos o tablas seleccionadas
+     */
+    public function generarBackupBaseDatos(Request $request)
+    {
+        try {
+            $adminUsername = $request->input('admin_username', 'admin@Unimap');
+            $tablesParam = $request->input('tables');
+
+            // Obtener tablas válidas existentes en el esquema
+            $existingTables = collect(DB::select("
+                SELECT table_name 
+                FROM information_schema.tables 
+                WHERE table_schema = DATABASE()
+            "))->pluck('table_name')->all();
+
+            $tablesToBackup = [];
+            if (!empty($tablesParam)) {
+                if (is_string($tablesParam)) {
+                    if (strtolower($tablesParam) === 'all') {
+                        $tablesToBackup = $existingTables;
+                    } else {
+                        $parsed = array_map('trim', explode(',', $tablesParam));
+                        $tablesToBackup = array_values(array_intersect($existingTables, $parsed));
+                    }
+                } elseif (is_array($tablesParam)) {
+                    $tablesToBackup = array_values(array_intersect($existingTables, $tablesParam));
+                }
+            }
+
+            if (empty($tablesToBackup)) {
+                $tablesToBackup = $existingTables;
+            }
+
+            // Preparar salida SQL
+            $dbName = DB::getDatabaseName();
+            $fechaHora = now()->toDateTimeString();
+            $pdo = DB::connection()->getPdo();
+
+            $sql = "-- ==============================================================\n";
+            $sql .= "-- UniMap 3D - Sistema de Respaldo de Base de Datos\n";
+            $sql .= "-- Base de datos: {$dbName}\n";
+            $sql .= "-- Generado por: {$adminUsername}\n";
+            $sql .= "-- Fecha y hora: {$fechaHora}\n";
+            $sql .= "-- Tablas incluidas: " . implode(', ', $tablesToBackup) . "\n";
+            $sql .= "-- ==============================================================\n\n";
+            $sql .= "SET FOREIGN_KEY_CHECKS = 0;\n";
+            $sql .= "SET NAMES utf8mb4;\n\n";
+
+            foreach ($tablesToBackup as $table) {
+                $sql .= "-- -------------------------------------------------------------\n";
+                $sql .= "-- Estructura y datos para la tabla `{$table}`\n";
+                $sql .= "-- -------------------------------------------------------------\n";
+                $sql .= "DROP TABLE IF EXISTS `{$table}`;\n";
+
+                // SHOW CREATE TABLE
+                $createRow = DB::select("SHOW CREATE TABLE `{$table}`");
+                if (!empty($createRow)) {
+                    $createTableSql = $createRow[0]->{'Create Table'};
+                    $sql .= $createTableSql . ";\n\n";
+                }
+
+                // Obtener datos
+                $rows = DB::table($table)->get();
+                if ($rows->count() > 0) {
+                    $chunks = $rows->chunk(200);
+                    foreach ($chunks as $chunk) {
+                        $insertValues = [];
+                        foreach ($chunk as $row) {
+                            $rowArray = (array)$row;
+                            $values = [];
+                            foreach ($rowArray as $col => $val) {
+                                if (is_null($val)) {
+                                    $values[] = "NULL";
+                                } elseif (is_numeric($val) && !is_string($val)) {
+                                    $values[] = $val;
+                                } else {
+                                    $values[] = $pdo->quote((string)$val);
+                                }
+                            }
+                            $insertValues[] = "(" . implode(', ', $values) . ")";
+                        }
+
+                        $firstRow = (array)$chunk->first();
+                        $colNames = array_map(function ($col) {
+                            return "`" . str_replace("`", "``", $col) . "`";
+                        }, array_keys($firstRow));
+
+                        $sql .= "INSERT INTO `{$table}` (" . implode(', ', $colNames) . ") VALUES\n";
+                        $sql .= implode(",\n", $insertValues) . ";\n";
+                    }
+                    $sql .= "\n";
+                }
+            }
+
+            $sql .= "SET FOREIGN_KEY_CHECKS = 1;\n";
+            $sql .= "-- =================== FIN DEL RESPALDO =======================\n";
+
+            // Auditoría
+            $admin = Admin::where('username', $adminUsername)->first();
+            AdminAuditoria::create([
+                'id_admin' => $admin ? $admin->id_admin : null,
+                'admin_username' => $adminUsername,
+                'tipo_accion' => 'BACKUP_DATABASE',
+                'modulo' => 'Base de Datos',
+                'descripcion' => "Respaldo generado para " . (count($tablesToBackup) === count($existingTables) ? "toda la base de datos (" . count($existingTables) . " tablas)" : count($tablesToBackup) . " tabla(s): " . implode(', ', $tablesToBackup)),
+                'detalles_json' => [
+                    'tablas' => $tablesToBackup,
+                    'total_tablas' => count($tablesToBackup),
+                    'tamano_bytes' => strlen($sql),
+                ],
+                'ip_origen' => $request->ip(),
+                'fecha_accion' => now(),
+            ]);
+
+            $nombreArchivo = 'unimap_backup_' . (count($tablesToBackup) === 1 ? $tablesToBackup[0] . '_' : 'full_') . date('Ymd_His') . '.sql';
+
+            return response($sql, 200, [
+                'Content-Type' => 'application/sql; charset=utf-8',
+                'Content-Disposition' => "attachment; filename=\"{$nombreArchivo}\"",
+                'Access-Control-Expose-Headers' => 'Content-Disposition',
+            ]);
+        } catch (\Exception $e) {
+            return response()->json([
+                'message' => 'Error al generar el respaldo SQL: ' . $e->getMessage(),
+            ], 500);
+        }
+    }
+
+    /**
+     * Formatear / vaciar (TRUNCATE) una tabla de la base de datos de forma segura
+     */
+    public function formatearTablaBaseDatos(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'table' => 'required|string',
+            'confirm_name' => 'required|string',
+            'admin_username' => 'required|string',
+        ], [
+            'table.required' => 'El nombre de la tabla es obligatorio.',
+            'confirm_name.required' => 'Debe escribir el nombre de la tabla para confirmar el formateo.',
+            'admin_username.required' => 'El usuario administrador es obligatorio.',
+        ]);
+
+        $table = trim($validated['table']);
+        $confirmName = trim($validated['confirm_name']);
+        $adminUsername = $validated['admin_username'];
+
+        if ($table !== $confirmName) {
+            return response()->json([
+                'message' => "El texto de confirmación ('{$confirmName}') no coincide exactamente con el nombre de la tabla ('{$table}').",
+            ], 422);
+        }
+
+        // Tablas absolutamente protegidas contra truncar
+        $protectedTables = ['migrations', 'tb_admins'];
+        if (in_array(strtolower($table), $protectedTables)) {
+            return response()->json([
+                'message' => "La tabla '{$table}' es crítica para el sistema y se encuentra protegida contra formateo.",
+            ], 403);
+        }
+
+        // Verificar que la tabla exista en DATABASE()
+        $existe = DB::select("
+            SELECT table_name 
+            FROM information_schema.tables 
+            WHERE table_schema = DATABASE() AND table_name = ?
+        ", [$table]);
+
+        if (empty($existe)) {
+            return response()->json([
+                'message' => "La tabla '{$table}' no existe en la base de datos.",
+            ], 404);
+        }
+
+        try {
+            $totalAntes = DB::table($table)->count();
+
+            // Ejecutar TRUNCATE con llaves foráneas desactivadas temporalmente
+            DB::statement('SET FOREIGN_KEY_CHECKS = 0;');
+            DB::statement("TRUNCATE TABLE `{$table}`;");
+            DB::statement('SET FOREIGN_KEY_CHECKS = 1;');
+
+            // Limpiar caché administrativa
+            Cache::flush();
+
+            // Auditoría
+            $admin = Admin::where('username', $adminUsername)->first();
+            AdminAuditoria::create([
+                'id_admin' => $admin ? $admin->id_admin : null,
+                'admin_username' => $adminUsername,
+                'tipo_accion' => 'FORMATEAR_TABLA',
+                'modulo' => 'Base de Datos',
+                'descripcion' => "Formateo/vaciado de la tabla '{$table}'. Se eliminaron {$totalAntes} registros.",
+                'detalles_json' => [
+                    'tabla' => $table,
+                    'registros_eliminados' => $totalAntes,
+                ],
+                'ip_origen' => $request->ip(),
+                'fecha_accion' => now(),
+            ]);
+
+            return response()->json([
+                'message' => "La tabla '{$table}' ha sido formateada exitosamente. Se eliminaron {$totalAntes} registros.",
+                'table' => $table,
+                'registros_eliminados' => $totalAntes,
+            ], 200);
+        } catch (\Exception $e) {
+            return response()->json([
+                'message' => "Error al formatear la tabla '{$table}': " . $e->getMessage(),
+            ], 500);
+        }
+    }
 }

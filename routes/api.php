@@ -61,5 +61,10 @@ Route::post('/admin/configuracion/modulos', [AdminController::class, 'guardarCon
 Route::post('/telemetria/carga-unity', [AdminController::class, 'registrarCargaUnity']);
 Route::get('/admin/telemetria/dashboard', [AdminController::class, 'obtenerTelemetriaDashboard']);
 
+// Gestión y Mantenimiento de Base de Datos
+Route::get('/admin/database/tables', [AdminController::class, 'obtenerTablasBaseDatos']);
+Route::match(['get', 'post'], '/admin/database/backup', [AdminController::class, 'generarBackupBaseDatos']);
+Route::post('/admin/database/truncate', [AdminController::class, 'formatearTablaBaseDatos']);
+
 
 

@@ -20,6 +20,13 @@ class UsuarioGeneral extends Model
         'numero_documento',
         'correo_institucional',
         'tipo_usuario',
+        'primer_semestre_usado',
+        'fecha_limite_primer_semestre',
         'fecha_sys',
+    ];
+
+    protected $casts = [
+        'primer_semestre_usado' => 'boolean',
+        'fecha_limite_primer_semestre' => 'datetime',
     ];
 }
