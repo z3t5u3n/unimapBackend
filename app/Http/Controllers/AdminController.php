@@ -22,6 +22,9 @@ use App\Models\RespuestaEncuesta;
 use App\Models\Tester;
 use App\Models\ConfiguracionModulo;
 use App\Models\TelemetriaCargaUnity;
+use App\Models\Administrativo;
+use App\Models\NominaAdministrativo;
+use App\Models\SolicitudAdministrativo;
 use Illuminate\Support\Facades\Http;
 
 class AdminController extends Controller
@@ -1835,4 +1838,367 @@ class AdminController extends Controller
             ], 500);
         }
     }
+
+    // ==========================================
+    // GESTIÓN DE PERSONAL ADMINISTRATIVO (EXCEL / SOLICITUDES)
+    // ==========================================
+
+    /**
+     * Cargar archivo Excel (.xlsx) o CSV con la nómina autorizada de administrativos
+     */
+    public function cargarExcelAdministrativos(Request $request): JsonResponse
+    {
+        $request->validate([
+            'archivo' => 'required|file|max:10240',
+            'admin_username' => 'nullable|string',
+        ], [
+            'archivo.required' => 'Debe adjuntar un archivo de Excel o CSV.',
+            'archivo.max' => 'El archivo no debe exceder 10 MB.',
+        ]);
+
+        $file = $request->file('archivo');
+        $extension = strtolower($file->getClientOriginalExtension());
+        $realPath = $file->getRealPath();
+
+        if (!in_array($extension, ['xlsx', 'csv', 'txt'])) {
+            return response()->json([
+                'message' => 'Formato no compatible. Por favor suba un archivo con extensión .xlsx o .csv.',
+            ], 422);
+        }
+
+        $filas = [];
+
+        try {
+            if ($extension === 'xlsx') {
+                $scriptPath = base_path('app/Helpers/parse_excel.py');
+                $cmd = "python3 " . escapeshellarg($scriptPath) . " " . escapeshellarg($realPath);
+                $output = shell_exec($cmd);
+                if (empty($output)) {
+                    return response()->json(['message' => 'No se pudo leer el archivo Excel o está vacío.'], 422);
+                }
+                $filas = json_decode($output, true);
+                if (!is_array($filas)) {
+                    return response()->json(['message' => 'Error al procesar el archivo Excel: estructura JSON inválida.'], 422);
+                }
+            } else {
+                // Lectura CSV nativa
+                if (($handle = fopen($realPath, 'r')) !== false) {
+                    $rawHeaders = fgetcsv($handle, 2000, ',');
+                    if (!$rawHeaders || count($rawHeaders) === 1) {
+                        rewind($handle);
+                        $rawHeaders = fgetcsv($handle, 2000, ';'); // Intentar con punto y coma
+                    }
+
+                    $headers = array_map(function ($h) {
+                        $s = mb_strtolower(trim($h), 'UTF-8');
+                        $s = iconv('UTF-8', 'ASCII//TRANSLIT//IGNORE', $s);
+                        $s = preg_replace('/[^a-z0-9]/', '_', $s);
+                        return trim(preg_replace('/_+/', '_', $s), '_');
+                    }, $rawHeaders ?? []);
+
+                    $delimitador = (strpos(file_get_contents($realPath, false, null, 0, 500), ';') !== false) ? ';' : ',';
+                    rewind($handle);
+                    fgetcsv($handle, 2000, $delimitador); // Saltar cabecera
+
+                    while (($row = fgetcsv($handle, 2000, $delimitador)) !== false) {
+                        if (!array_filter($row)) continue;
+                        $item = [];
+                        foreach ($headers as $idx => $key) {
+                            if (!empty($key)) {
+                                $item[$key] = isset($row[$idx]) ? trim($row[$idx]) : '';
+                            }
+                        }
+                        $filas[] = $item;
+                    }
+                    fclose($handle);
+                }
+            }
+
+            if (empty($filas)) {
+                return response()->json(['message' => 'El archivo no contiene filas de datos para procesar.'], 422);
+            }
+
+            $guardados = 0;
+            $actualizados = 0;
+
+            foreach ($filas as $fila) {
+                // Mapeo flexible de columnas
+                $documento = $fila['numero_documento'] ?? $fila['documento'] ?? $fila['cedula'] ?? $fila['cc'] ?? null;
+                $nombres = $fila['nombres'] ?? $fila['nombre'] ?? null;
+                $apellidos = $fila['apellidos'] ?? $fila['apellido'] ?? '';
+                $cargo = $fila['cargo'] ?? $fila['puesto'] ?? 'Funcionario Administrativo';
+                $dependencia = $fila['dependencia'] ?? $fila['oficina'] ?? $fila['area'] ?? $fila['departamento'] ?? 'Administración Central';
+                $correo = $fila['correo_institucional'] ?? $fila['correo'] ?? $fila['email'] ?? null;
+                $extensionTel = $fila['telefono_extension'] ?? $fila['extension'] ?? $fila['telefono'] ?? null;
+
+                if (empty($documento) || empty($nombres)) {
+                    continue; // Saltar filas sin datos esenciales
+                }
+
+                $docLimpio = trim((string)$documento);
+
+                $existe = NominaAdministrativo::where('numero_documento', $docLimpio)->first();
+
+                NominaAdministrativo::updateOrCreate(
+                    ['numero_documento' => $docLimpio],
+                    [
+                        'nombres' => trim($nombres),
+                        'apellidos' => trim($apellidos),
+                        'cargo' => trim($cargo),
+                        'dependencia' => trim($dependencia),
+                        'correo_institucional' => !empty($correo) ? strtolower(trim($correo)) : null,
+                        'telefono_extension' => !empty($extensionTel) ? trim($extensionTel) : null,
+                        'fecha_cargue' => now(),
+                    ]
+                );
+
+                if ($existe) {
+                    $actualizados++;
+                } else {
+                    $guardados++;
+                }
+            }
+
+            $adminUsername = $request->input('admin_username', 'admin');
+            $admin = Admin::where('username', $adminUsername)->first();
+            AdminAuditoria::create([
+                'id_admin' => $admin ? $admin->id_admin : null,
+                'admin_username' => $adminUsername,
+                'tipo_accion' => 'CARGUE_EXCEL_ADMINISTRATIVOS',
+                'modulo' => 'Personal Administrativo',
+                'descripcion' => "Cargue de nómina de administrativos. Registrados: {$guardados}, Actualizados: {$actualizados}.",
+                'detalles_json' => [
+                    'archivo' => $file->getClientOriginalName(),
+                    'nuevos' => $guardados,
+                    'actualizados' => $actualizados,
+                    'total_procesados' => count($filas),
+                ],
+                'ip_origen' => $request->ip(),
+                'fecha_accion' => now(),
+            ]);
+
+            return response()->json([
+                'message' => "Archivo procesado exitosamente. Se agregaron {$guardados} funcionarios nuevos y se actualizaron {$actualizados}.",
+                'nuevos' => $guardados,
+                'actualizados' => $actualizados,
+                'total_filas' => count($filas),
+            ], 200);
+
+        } catch (\Exception $e) {
+            return response()->json([
+                'message' => 'Ocurrió un error al procesar el archivo: ' . $e->getMessage(),
+            ], 500);
+        }
+    }
+
+    /**
+     * Obtener lista de nómina cargada, solicitudes pendientes y verificación cruzada
+     */
+    public function obtenerDatosAdministrativos(): JsonResponse
+    {
+        $nomina = NominaAdministrativo::orderBy('id_nomina', 'desc')->get();
+        $solicitudes = SolicitudAdministrativo::orderBy('id_solicitud', 'desc')->get();
+
+        // Cruzar cada solicitud con la nómina para facilitar la aprobación
+        $solicitudesEnriquecidas = $solicitudes->map(function ($sol) use ($nomina) {
+            $solArray = $sol->toArray();
+            
+            // Buscar coincidencia en nómina por número de documento
+            $coincidencia = $nomina->first(function ($nom) use ($sol) {
+                return (string)trim($nom->numero_documento) === (string)trim($sol->numero_documento);
+            });
+
+            if ($coincidencia) {
+                $solArray['coincide_nomina'] = true;
+                $solArray['datos_nomina'] = [
+                    'id_nomina' => $coincidencia->id_nomina,
+                    'nombres' => $coincidencia->nombres,
+                    'apellidos' => $coincidencia->apellidos,
+                    'cargo' => $coincidencia->cargo,
+                    'dependencia' => $coincidencia->dependencia,
+                    'correo_institucional' => $coincidencia->correo_institucional,
+                    'telefono_extension' => $coincidencia->telefono_extension,
+                    'estado' => $coincidencia->estado,
+                ];
+
+                // Comprobar similitud de nombres
+                $nomCompletoSol = mb_strtolower(trim("{$sol->nombres} {$sol->apellidos}"), 'UTF-8');
+                $nomCompletoNom = mb_strtolower(trim("{$coincidencia->nombres} {$coincidencia->apellidos}"), 'UTF-8');
+                similar_text($nomCompletoSol, $nomCompletoNom, $porcentaje);
+                $solArray['similitud_nombre'] = round($porcentaje, 1);
+            } else {
+                $solArray['coincide_nomina'] = false;
+                $solArray['datos_nomina'] = null;
+                $solArray['similitud_nombre'] = 0;
+            }
+
+            return $solArray;
+        });
+
+        // Contar funcionarios activos vinculados en tb_administrativo
+        $totalActivos = Administrativo::count();
+
+        return response()->json([
+            'nomina' => $nomina,
+            'solicitudes' => $solicitudesEnriquecidas,
+            'metricas' => [
+                'total_nomina' => $nomina->count(),
+                'total_solicitudes_pendientes' => $solicitudes->where('estado', 'pendiente')->count(),
+                'total_activos' => $totalActivos,
+            ]
+        ], 200);
+    }
+
+    /**
+     * Aprobar solicitud de cambio a Administrativo
+     */
+    public function aprobarSolicitudAdministrativo(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'id_solicitud' => 'required|integer|exists:tb_solicitudes_administrativo,id_solicitud',
+            'admin_username' => 'nullable|string',
+            'cargo' => 'nullable|string|max:150',
+            'dependencia' => 'nullable|string|max:150',
+            'correo_institucional' => 'nullable|string|max:150',
+            'telefono_extension' => 'nullable|string|max:50',
+        ]);
+
+        $solicitud = SolicitudAdministrativo::findOrFail($validated['id_solicitud']);
+        $usuario = UsuarioGeneral::where('id_usuario', $solicitud->id_usuario)->first();
+
+        if (!$usuario) {
+            return response()->json(['message' => 'El usuario solicitante no existe.'], 404);
+        }
+
+        // Buscar coincidencia en nómina si no se proveyeron datos manuales
+        $nomina = NominaAdministrativo::where('numero_documento', $solicitud->numero_documento)->first();
+
+        $cargo = $validated['cargo'] ?? $nomina?->cargo ?? 'Funcionario Administrativo';
+        $dependencia = $validated['dependencia'] ?? $nomina?->dependencia ?? 'Administración Central';
+        $correo = $validated['correo_institucional'] ?? $nomina?->correo_institucional ?? $solicitud->correo_solicitante ?? $usuario->correo_institucional;
+        $extension = $validated['telefono_extension'] ?? $nomina?->telefono_extension ?? null;
+
+        // 1. Cambiar rol en tb_usuario_general a 3 (Administrativo)
+        $usuario->tipo_usuario = 3;
+        if (!empty($correo)) {
+            $usuario->correo_institucional = $correo;
+        }
+        $usuario->save();
+
+        // 2. Crear o actualizar en tb_administrativo
+        $administrativo = Administrativo::updateOrCreate(
+            ['id_usuario' => $usuario->id_usuario],
+            [
+                'cargo' => $cargo,
+                'dependencia' => $dependencia,
+                'correo_institucional' => $correo,
+                'telefono_extension' => $extension,
+                'fecha_registro' => now(),
+            ]
+        );
+
+        // 3. Marcar solicitud como aprobada
+        $adminUsername = $validated['admin_username'] ?? 'admin';
+        $solicitud->estado = 'aprobada';
+        $solicitud->revisado_por = $adminUsername;
+        $solicitud->fecha_resolucion = now();
+        $solicitud->save();
+
+        // 4. Actualizar estado en nómina a 'vinculado'
+        if ($nomina) {
+            $nomina->estado = 'vinculado';
+            $nomina->save();
+        }
+
+        // 5. Registrar auditoría
+        $admin = Admin::where('username', $adminUsername)->first();
+        AdminAuditoria::create([
+            'id_admin' => $admin ? $admin->id_admin : null,
+            'admin_username' => $adminUsername,
+            'tipo_accion' => 'APROBAR_ROL_ADMINISTRATIVO',
+            'modulo' => 'Personal Administrativo',
+            'descripcion' => "Aprobación de rol Administrativo para {$usuario->nombres} {$usuario->apellidos} (CC {$usuario->numero_documento}) con cargo '{$cargo}'.",
+            'detalles_json' => [
+                'id_usuario' => $usuario->id_usuario,
+                'numero_documento' => $usuario->numero_documento,
+                'cargo' => $cargo,
+                'dependencia' => $dependencia,
+            ],
+            'ip_origen' => $request->ip(),
+            'fecha_accion' => now(),
+        ]);
+
+        Cache::flush();
+
+        return response()->json([
+            'message' => "Rol de Administrativo asignado exitosamente a {$usuario->nombres} {$usuario->apellidos}.",
+            'administrativo' => $administrativo,
+        ], 200);
+    }
+
+    /**
+     * Rechazar solicitud de cambio a Administrativo
+     */
+    public function rechazarSolicitudAdministrativo(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'id_solicitud' => 'required|integer|exists:tb_solicitudes_administrativo,id_solicitud',
+            'motivo_rechazo' => 'nullable|string|max:500',
+            'admin_username' => 'nullable|string',
+        ]);
+
+        $solicitud = SolicitudAdministrativo::findOrFail($validated['id_solicitud']);
+        $adminUsername = $validated['admin_username'] ?? 'admin';
+
+        $solicitud->estado = 'rechazada';
+        $solicitud->motivo_rechazo = $validated['motivo_rechazo'] ?? 'Los datos no concuerdan con la nómina oficial institucional.';
+        $solicitud->revisado_por = $adminUsername;
+        $solicitud->fecha_resolucion = now();
+        $solicitud->save();
+
+        $admin = Admin::where('username', $adminUsername)->first();
+        AdminAuditoria::create([
+            'id_admin' => $admin ? $admin->id_admin : null,
+            'admin_username' => $adminUsername,
+            'tipo_accion' => 'RECHAZAR_ROL_ADMINISTRATIVO',
+            'modulo' => 'Personal Administrativo',
+            'descripcion' => "Rechazo de solicitud de rol Administrativo para documento {$solicitud->numero_documento}. Motivo: {$solicitud->motivo_rechazo}",
+            'detalles_json' => [
+                'id_solicitud' => $solicitud->id_solicitud,
+                'numero_documento' => $solicitud->numero_documento,
+                'motivo' => $solicitud->motivo_rechazo,
+            ],
+            'ip_origen' => $request->ip(),
+            'fecha_accion' => now(),
+        ]);
+
+        return response()->json([
+            'message' => 'Solicitud rechazada.',
+            'solicitud' => $solicitud,
+        ], 200);
+    }
+
+    /**
+     * Eliminar un registro individual de la nómina
+     */
+    public function eliminarNominaAdministrativo($id): JsonResponse
+    {
+        $nomina = NominaAdministrativo::find($id);
+        if (!$nomina) {
+            return response()->json(['message' => 'Registro no encontrado.'], 404);
+        }
+
+        $nomina->delete();
+        return response()->json(['message' => 'Funcionario eliminado de la nómina.'], 200);
+    }
+
+    /**
+     * Vaciar toda la nómina de funcionarios
+     */
+    public function limpiarNominaAdministrativos(Request $request): JsonResponse
+    {
+        NominaAdministrativo::truncate();
+        return response()->json(['message' => 'Nómina de administrativos vaciada con éxito.'], 200);
+    }
 }
+

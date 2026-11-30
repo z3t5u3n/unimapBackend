@@ -66,5 +66,14 @@ Route::get('/admin/database/tables', [AdminController::class, 'obtenerTablasBase
 Route::match(['get', 'post'], '/admin/database/backup', [AdminController::class, 'generarBackupBaseDatos']);
 Route::post('/admin/database/truncate', [AdminController::class, 'formatearTablaBaseDatos']);
 
+// Gestión de Rol Administrativo (Usuario)
+Route::post('/usuario/solicitar-cambio-administrativo', [UsuarioGeneralController::class, 'solicitarCambioAdministrativo']);
+Route::get('/usuario/{id_usuario}/estado-solicitud-administrativo', [UsuarioGeneralController::class, 'obtenerEstadoSolicitudAdministrativo']);
 
-
+// Gestión de Personal Administrativo (Admin)
+Route::post('/admin/administrativos/cargar-excel', [AdminController::class, 'cargarExcelAdministrativos']);
+Route::get('/admin/administrativos/datos', [AdminController::class, 'obtenerDatosAdministrativos']);
+Route::post('/admin/administrativos/aprobar', [AdminController::class, 'aprobarSolicitudAdministrativo']);
+Route::post('/admin/administrativos/rechazar', [AdminController::class, 'rechazarSolicitudAdministrativo']);
+Route::delete('/admin/administrativos/nomina/{id}', [AdminController::class, 'eliminarNominaAdministrativo']);
+Route::delete('/admin/administrativos/nomina-limpiar', [AdminController::class, 'limpiarNominaAdministrativos']);

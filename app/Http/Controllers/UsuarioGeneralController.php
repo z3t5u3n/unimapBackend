@@ -13,6 +13,9 @@ use App\Models\VerificacionRol;
 use App\Models\Estudiante;
 use App\Models\Carrera;
 use App\Models\Semestre;
+use App\Models\Administrativo;
+use App\Models\NominaAdministrativo;
+use App\Models\SolicitudAdministrativo;
 use App\Models\Notificacion;
 use App\Models\Encuesta;
 use App\Models\RespuestaEncuesta;
@@ -148,7 +151,28 @@ class UsuarioGeneralController extends Controller
             $datos['nombre_semestre'] = null;
         }
 
-        $datos['nombre_tipo'] = ((int)$usuario->tipo_usuario === 2) ? 'Estudiante' : 'General';
+        $administrativo = Administrativo::where('id_usuario', $usuario->id_usuario)->first();
+        if ($administrativo) {
+            $datos['cargo'] = $administrativo->cargo;
+            $datos['dependencia'] = $administrativo->dependencia;
+            $datos['telefono_extension'] = $administrativo->telefono_extension;
+            if (empty($datos['correo_institucional']) && !empty($administrativo->correo_institucional)) {
+                $datos['correo_institucional'] = $administrativo->correo_institucional;
+            }
+        } else {
+            $datos['cargo'] = null;
+            $datos['dependencia'] = null;
+            $datos['telefono_extension'] = null;
+        }
+
+        if ((int)$usuario->tipo_usuario === 2) {
+            $datos['nombre_tipo'] = 'Estudiante';
+        } elseif ((int)$usuario->tipo_usuario === 3) {
+            $datos['nombre_tipo'] = 'Administrativo';
+        } else {
+            $datos['nombre_tipo'] = 'General';
+        }
+
         $datos['primer_semestre_usado'] = (bool)($usuario->primer_semestre_usado ?? false);
         $datos['fecha_limite_primer_semestre'] = $usuario->fecha_limite_primer_semestre ? $usuario->fecha_limite_primer_semestre->toIso8601String() : null;
         $datos['es_provisional_primer_semestre'] = !empty($usuario->fecha_limite_primer_semestre);
@@ -756,5 +780,81 @@ class UsuarioGeneralController extends Controller
             'respuesta' => $respuesta,
         ], 201);
     }
+
+    // Solicitar cambio de rol a Administrativo
+    public function solicitarCambioAdministrativo(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'id_usuario' => 'required|string|exists:tb_usuario_general,id_usuario',
+            'correo_institucional' => 'nullable|string|email|max:150',
+        ], [
+            'id_usuario.required' => 'El identificador de usuario es obligatorio.',
+            'id_usuario.exists' => 'El usuario no existe.',
+        ]);
+
+        $usuario = UsuarioGeneral::where('id_usuario', $validated['id_usuario'])->first();
+
+        if ((int)$usuario->tipo_usuario === 3) {
+            return response()->json([
+                'mensaje' => 'Ya posees el rol de Administrativo activo.',
+                'estado' => 'ya_activo',
+            ], 400);
+        }
+
+        // Revisar si ya tiene una solicitud pendiente
+        $solicitudPendiente = SolicitudAdministrativo::where('id_usuario', $usuario->id_usuario)
+            ->where('estado', 'pendiente')
+            ->first();
+
+        if ($solicitudPendiente) {
+            return response()->json([
+                'mensaje' => 'Ya tienes una solicitud pendiente de revisión por el Administrador.',
+                'solicitud' => $solicitudPendiente,
+                'estado' => 'pendiente',
+            ], 200);
+        }
+
+        $correo = !empty($validated['correo_institucional'])
+            ? strtolower(trim($validated['correo_institucional']))
+            : ($usuario->correo_institucional ?? null);
+
+        $solicitud = SolicitudAdministrativo::create([
+            'id_usuario' => $usuario->id_usuario,
+            'numero_documento' => $usuario->numero_documento,
+            'nombres' => $usuario->nombres,
+            'apellidos' => $usuario->apellidos,
+            'correo_solicitante' => $correo,
+            'estado' => 'pendiente',
+            'fecha_solicitud' => now(),
+        ]);
+
+        return response()->json([
+            'mensaje' => 'Solicitud enviada con éxito. El administrador verificará tu documento y autorizará el cambio de rol.',
+            'solicitud' => $solicitud,
+            'estado' => 'pendiente',
+        ], 201);
+    }
+
+    // Consultar estado de la solicitud de rol administrativo
+    public function obtenerEstadoSolicitudAdministrativo($idUsuario): JsonResponse
+    {
+        $usuario = UsuarioGeneral::where('id_usuario', $idUsuario)->first();
+        if (!$usuario) {
+            return response()->json(['mensaje' => 'Usuario no encontrado.'], 404);
+        }
+
+        $solicitud = SolicitudAdministrativo::where('id_usuario', $idUsuario)
+            ->orderBy('id_solicitud', 'desc')
+            ->first();
+
+        $administrativo = Administrativo::where('id_usuario', $idUsuario)->first();
+
+        return response()->json([
+            'es_administrativo' => (int)$usuario->tipo_usuario === 3,
+            'solicitud' => $solicitud,
+            'datos_administrativo' => $administrativo,
+        ], 200);
+    }
 }
+
 

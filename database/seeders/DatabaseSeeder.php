@@ -30,7 +30,7 @@ class DatabaseSeeder extends Seeder
         $tipos = [
             ['id_tipo' => 1, 'tipo_usuario' => 'general'],
             ['id_tipo' => 2, 'tipo_usuario' => 'estudiante'],
-            ['id_tipo' => 3, 'tipo_usuario' => 'profesor'],
+            ['id_tipo' => 3, 'tipo_usuario' => 'administrativo'],
         ];
         foreach ($tipos as $tipo) {
             DB::table('tb_tipo_usuario')->updateOrInsert(

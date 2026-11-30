@@ -29,4 +29,15 @@ class UsuarioGeneral extends Model
         'primer_semestre_usado' => 'boolean',
         'fecha_limite_primer_semestre' => 'datetime',
     ];
+
+    public function estudiante()
+    {
+        return $this->hasOne(Estudiante::class, 'id_usuario', 'id_usuario');
+    }
+
+    public function administrativo()
+    {
+        return $this->hasOne(Administrativo::class, 'id_usuario', 'id_usuario');
+    }
 }
+
