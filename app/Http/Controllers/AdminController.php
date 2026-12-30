@@ -1278,14 +1278,16 @@ class AdminController extends Controller
     public function obtenerConfiguracionModulos(): JsonResponse
     {
         try {
-            $config = ConfiguracionModulo::firstOrCreate(
-                ['clave' => 'modulos_usuario'],
-                [
-                    'mostrar_mapa_3d' => true,
-                    'mostrar_mapa_gps' => true,
-                    'mostrar_recorridos' => true,
-                ]
-            );
+            $config = \Illuminate\Support\Facades\Cache::remember('configuracion_modulos', 600, function () {
+                return ConfiguracionModulo::firstOrCreate(
+                    ['clave' => 'modulos_usuario'],
+                    [
+                        'mostrar_mapa_3d' => true,
+                        'mostrar_mapa_gps' => true,
+                        'mostrar_recorridos' => true,
+                    ]
+                );
+            });
 
             $datos = [
                 'mostrarBotonMapa' => (bool)$config->mostrar_mapa_3d,
@@ -1345,6 +1347,7 @@ class AdminController extends Controller
                     'mostrar_recorridos' => $mostrarRecorridos,
                 ]
             );
+            \Illuminate\Support\Facades\Cache::forget('configuracion_modulos');
 
             // Registrar auditoría de forma segura (sin fallar si faltan datos de admin)
             try {

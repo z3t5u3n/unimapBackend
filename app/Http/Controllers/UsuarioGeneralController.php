@@ -22,6 +22,7 @@ use App\Models\RespuestaEncuesta;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Cache;
 
 class UsuarioGeneralController extends Controller
 {
@@ -372,16 +373,17 @@ class UsuarioGeneralController extends Controller
         ], 201);
     }
 
-    // Obtener catálogo de carreras y semestres para formulario de estudiante
+    // Obtener catálogo de carreras y semestres para formulario de estudiante (cacheado 1 hora)
     public function obtenerDatosAcademicos(): JsonResponse
     {
-        $carreras = Carrera::orderBy('carrera', 'asc')->get();
-        $semestres = Semestre::orderBy('id_semestres', 'asc')->get();
+        $datos = Cache::remember('datos_academicos', 3600, function () {
+            return [
+                'carreras' => Carrera::orderBy('carrera', 'asc')->get(),
+                'semestres' => Semestre::orderBy('id_semestres', 'asc')->get(),
+            ];
+        });
 
-        return response()->json([
-            'carreras' => $carreras,
-            'semestres' => $semestres,
-        ], 200);
+        return response()->json($datos, 200);
     }
 
     // Método para solicitar cambio de rol a Estudiante mediante correo @itfip.edu.co (vigencia 1 semana si es 1er semestre, o 5 min si >= 2do semestre)
@@ -702,9 +704,11 @@ class UsuarioGeneralController extends Controller
     // ==============================================================
     public function obtenerNotificacionesActivas(): JsonResponse
     {
-        $notificaciones = Notificacion::where('activo', true)
-            ->orderBy('id_notificacion', 'desc')
-            ->get();
+        $notificaciones = Cache::remember('notificaciones_activas', 300, function () {
+            return Notificacion::where('activo', true)
+                ->orderBy('id_notificacion', 'desc')
+                ->get();
+        });
 
         return response()->json([
             'notificaciones' => $notificaciones,
@@ -718,9 +722,11 @@ class UsuarioGeneralController extends Controller
     public function obtenerEncuestaActiva(Request $request): JsonResponse
     {
         $idUsuario = $request->query('id_usuario');
-        $encuesta = Encuesta::where('activo', true)
-            ->orderBy('id_encuesta', 'desc')
-            ->first();
+        $encuesta = Cache::remember('encuesta_activa', 300, function () {
+            return Encuesta::where('activo', true)
+                ->orderBy('id_encuesta', 'desc')
+                ->first();
+        });
 
         if (!$encuesta) {
             return response()->json([
